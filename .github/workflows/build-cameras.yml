@@ -90,6 +90,9 @@ jobs:
   build:
     needs: setup
     runs-on: ubuntu-latest
+    # The download gives up by itself after 3 hours. This stops anything else from holding the
+    # catalog job back for GitHub's 6-hour limit, as California did on 2026-12-13..16.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -107,33 +110,21 @@ jobs:
           # the Geofabrik <region>-updates feed before filtering — but NEVER
           # tag-filter the .osc diffs directly: osmium-tool#163.)
           #
-          # Geofabrik returns 502/503 while its ~21:00 CET refresh republishes
-          # every extract; that overload froze 11 states on 2026-08-28. curl's
-          # built-in --retry alone exhausted inside the window, so wrap it in an
-          # OUTER loop with a long sleep that outlasts a multi-minute refresh.
-          # No mirror fallback: no public mirror carries the identical
-          # <region>-latest.osm.pbf layout (GWDG/openstreetmap.fr both 404 it),
-          # and a per-state failure no longer freezes the catalog now that the
-          # catalog job runs with if: always() + a coverage floor.
+          # fetch-state-extract.py (tests: test_fetch_state_extract.py) resumes a
+          # lost connection and checks the finished file against Geofabrik's
+          # checksum. The loop it replaced cut every try at 15 minutes and started
+          # again from zero: California (1.3 GB) never finished, and Texas, Florida
+          # and New York needed up to 18 tries. It waits 15 minutes without data,
+          # which outlasts Geofabrik's 502/503 spells during its ~21:00 CET refresh.
+          # No mirror fallback: no public mirror carries this file layout.
           #
           # Geofabrik serves each US state as <path>/<name>-latest.osm.pbf
-          # (e.g. north-america/us/texas/texas-latest.osm.pbf). The old flat
-          # <path>-latest.osm.pbf answered 404 while Geofabrik moved to this
-          # layout (2026-11-14..21: up to 52/52 states failed) and now only
-          # 301-redirects, so the URL is built in the new layout directly.
+          # (e.g. north-america/us/texas/texas-latest.osm.pbf).
           P="${{ matrix.path }}"
-          URL="https://download.geofabrik.de/${P}/${P##*/}-latest.osm.pbf"
-          for attempt in 1 2 3 4; do
-            if curl -fL --retry 6 --retry-delay 15 --retry-all-errors \
-                    --retry-connrefused --max-time 900 -o region.osm.pbf "$URL"; then
-              ls -lh region.osm.pbf
-              exit 0
-            fi
-            echo "::warning::${{ matrix.id }}: Geofabrik download attempt $attempt failed; sleeping before retry."
-            sleep 90
-          done
-          echo "::error::${{ matrix.id }}: Geofabrik unreachable after 4 rounds — skipping this state (its prior release asset is retained)."
-          exit 1
+          python3 scripts/ghostroute-tiles-workflow/fetch-state-extract.py \
+            "https://download.geofabrik.de/${P}/${P##*/}-latest.osm.pbf" region.osm.pbf \
+            --state "${{ matrix.id }}"
+          ls -lh region.osm.pbf
 
       - name: Extract threat points (ALPR + enforcement tiers)
         run: |
