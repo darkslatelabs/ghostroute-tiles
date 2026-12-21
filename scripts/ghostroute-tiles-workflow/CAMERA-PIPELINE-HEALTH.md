@@ -11,7 +11,7 @@ the invariants that keep that true and a 60-second health check. Complements
 tiny `cameras-<state>.json` + `cameras-catalog.json` on the **`cameras-latest`** GitHub Release →
 the app polls the catalog and downloads only changed states. Tiles (`build-tiles.yml` → `tiles-latest`)
 and basemaps (`basemap-latest`) are SEPARATE producers on their own cadences. Repo:
-`badasteroid/ghostroute-tiles`.
+`darkslatelabs/ghostroute-tiles`.
 
 ## INVARIANTS — do not break these
 
@@ -42,7 +42,7 @@ and basemaps (`basemap-latest`) are SEPARATE producers on their own cadences. Re
 ## 60-second health check (run any time; needs `gh` authed to the tiles repo)
 
 ```
-R=badasteroid/ghostroute-tiles
+R=darkslatelabs/ghostroute-tiles
 # 1) daily job ENABLED + running? (state must be 'active'; last run within ~24h, success)
 gh api repos/$R/actions/workflows --jq '.workflows[] | select(.path|test("build-cameras")) | {name,state}'
 gh run list -R $R --workflow=build-cameras.yml -L 3
@@ -57,6 +57,20 @@ grep -rn "releases/latest" src/services/*.ts   # expect ZERO matches
 
 PASS = workflow `active` + a run within ~24h + a state asset `updated_at` within ~24h + no
 `src/services/*.ts` match for `/releases/latest`.
+
+## Findings 2026-12-17 — California frozen since 12 December: downloads restarted from zero
+
+- **Cause:** the download loop stopped every try after 15 minutes (`curl --max-time 900`) and started
+  again from zero. California is 1.34 GB; on 12-14, 12-15 and 12-16 its 23 tries per day each got 91 to
+  1,091 MB. From 12-13 to 12-16 the job ran into GitHub's 6-hour limit, and because the catalog job waits
+  for every state, all states' updates reached the app hours late.
+- **Others hit it too:** Texas, Florida and New York finished only after up to 18 tries (288 minutes).
+- **Fix:** `fetch-state-extract.py` resumes where the connection stopped and checks the finished file
+  against Geofabrik's checksum. It gives up after 15 minutes without data or 3 hours in total. The build
+  job has `timeout-minutes: 240`. Tests: `test_fetch_state_extract.py`.
+- **Still open:** Geofabrik refuses some GitHub runners outright, 31 of 208 state jobs in the runs of
+  12-10, 12-14, 12-15 and 12-16. None of the 31 recovered within 11 minutes of retrying. Such a state
+  keeps its previous camera file until the next run, which gets a new runner.
 
 ## Findings 2026-11-30 — North Dakota frozen 40 days, Geofabrik layout change, workflows auto-disabled
 
@@ -127,7 +141,7 @@ freeze the layer permanently.
 - Extract/guards CORRECT: vandalism 30%, `overpass-` id gate, schema 2 all present in `build-cameras.yml`.
 - **ISSUE — daily job is DISABLED** (`disabled_manually`); last successful run 2026-07-11, so cameras
   are frozen ~6 days. Re-enable to restore freshness: `gh workflow enable build-cameras.yml -R
-  badasteroid/ghostroute-tiles` (or in the repo Actions UI). Confirm it was not disabled intentionally.
+  darkslatelabs/ghostroute-tiles` (or in the repo Actions UI). Confirm it was not disabled intentionally.
 - **FIXED — `make_latest: false`** was absent from both `build-cameras.yml` publish steps (lost in the
   typed-extract-v2 rewrite; `git log -S make_latest` shows it was never in the app-repo copy). Restored
   here 2026-07-17. The authoritative CI copy in the tiles repo needs the same change synced. "Latest"
