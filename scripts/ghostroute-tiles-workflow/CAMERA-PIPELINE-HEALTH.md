@@ -58,6 +58,30 @@ grep -rn "releases/latest" src/services/*.ts   # expect ZERO matches
 PASS = workflow `active` + a run within ~24h + a state asset `updated_at` within ~24h + no
 `src/services/*.ts` match for `/releases/latest`.
 
+## Findings 2026-12-22 — refused states get a fresh machine the same day
+
+- **Problem:** Geofabrik refuses some GitHub machines outright (curl exit 7, "Could not connect to
+  server"): 81 of 520 state jobs in the 10 runs measured, 6 to 13 states a day since 12-17. None of the 81
+  got through, in 11 to 15 minutes of trying. On 12-22 each refused machine kept trying for 15 minutes
+  while 14 to 27 other states downloaded, so it is the machine that is refused, not the hour. A refused
+  state kept its previous cameras until the next day: district-of-columbia on 12-20, 12-21 and 12-22.
+- **Fix, `fetch-state-extract.py`:** gives up after 2 minutes when every connection was refused. A refusal
+  after data has arrived still gets the full 15 minutes.
+- **Fix, `build-cameras.yml`:** `missing` lists the states whose camera file is older than the run
+  (`states-to-retry.py`, which reads the release, not the job results), and `retry` gives each one a
+  fresh machine. `still-missing` and `last-retry` do that once more. The catalog goes out after the
+  first try and again after the retries.
+- **A green daily run now means every state got a new camera file.** Only the last try can fail the run.
+- **Expected:** about 0.2 refused states a day instead of 6 to 13, if a fresh machine is refused as often
+  as the first one (16%).
+- **RECEIPT** (dispatched from a test branch whose only extra step points Geofabrik's name at the machine
+  itself, so every connection is refused; the branch is deleted):
+  - run `51105499899`: delaware refused once and rhode-island twice, both published by a fresh machine,
+    each refused machine gave up after 2 minutes, both catalogs list 52 states, run green in 6.8 minutes;
+  - run `51107151047`: wyoming, nothing to retry, the retry jobs were skipped, run green;
+  - run `51107606227`: vermont refused in all three tries, run red, vermont kept its previous file and
+    stayed in the catalog.
+
 ## Findings 2026-12-17 — California frozen since 12 December: downloads restarted from zero
 
 - **Cause:** the download loop stopped every try after 15 minutes (`curl --max-time 900`) and started
@@ -68,9 +92,8 @@ PASS = workflow `active` + a run within ~24h + a state asset `updated_at` within
 - **Fix:** `fetch-state-extract.py` resumes where the connection stopped and checks the finished file
   against Geofabrik's checksum. It gives up after 15 minutes without data or 3 hours in total. The build
   job has `timeout-minutes: 240`. Tests: `test_fetch_state_extract.py`.
-- **Still open:** Geofabrik refuses some GitHub runners outright, 31 of 208 state jobs in the runs of
-  12-10, 12-14, 12-15 and 12-16. None of the 31 recovered within 11 minutes of retrying. Such a state
-  keeps its previous camera file until the next run, which gets a new runner.
+- **Refused machines (fixed 2026-12-22, section above):** Geofabrik refused 31 of 208 state jobs outright
+  in the runs of 12-10, 12-14, 12-15 and 12-16, and none recovered within 11 minutes.
 
 ## Findings 2026-11-30 — North Dakota frozen 40 days, Geofabrik layout change, workflows auto-disabled
 
