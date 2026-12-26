@@ -30,14 +30,16 @@ SIZE = 300_000
 
 class MapServer:
     """`plan` holds one dict per data request, in order; requests after that are served normally.
-    Keys: drop (close after N bytes), stall (go silent after N bytes), status (HTTP error)."""
+    Keys: drop (close after N bytes), stall (go silent after N bytes), status (HTTP error).
+    `closed_for`: refuse every connection for that many seconds first."""
 
-    def __init__(self, plan=(), rate=None, ranges=True, md5=True, on_request=None):
+    def __init__(self, plan=(), rate=None, ranges=True, md5=True, on_request=None, closed_for=0):
         rnd = random.Random(7)
         self.files = {"261216": rnd.randbytes(SIZE), "261217": rnd.randbytes(SIZE)}
         self.day, self.plan, self.rate = "261216", list(plan), rate
         self.ranges_ok, self.md5_ok, self.on_request = ranges, md5, on_request
         self.served = []  # (day, first byte sent) per data request
+        self.closed_for = closed_for
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -114,14 +116,49 @@ class MapServer:
         self.url = f"http://127.0.0.1:{self.http.server_port}/us/testland/testland-latest.osm.pbf"
 
     def __enter__(self):
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.serving, self.finished = False, False
+        if self.closed_for:
+            self.http.server_close()
+            self.reopen_after(self.closed_for)
+        else:
+            self.serve()
         return self
 
-    def __exit__(self, *a):
+    def serve(self):
+        self.serving = True
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+    def close_for(self, seconds):
         self.http.shutdown()
+        self.http.server_close()
+        self.serving = False
+        self.reopen_after(seconds)
+
+    def reopen_after(self, seconds):
+        def reopen():
+            time.sleep(seconds)
+            if not self.finished:
+                self.http = http.server.ThreadingHTTPServer(self.http.server_address, self.http.RequestHandlerClass)
+                self.http.daemon_threads = True
+                self.serve()
+
+        threading.Thread(target=reopen, daemon=True).start()
+
+    def __exit__(self, *a):
+        self.finished = True
+        if self.serving:  # shutdown() waits forever on a server that never started
+            self.http.shutdown()
 
 
-def fetch(url, deadline=20, no_progress=4, stall=1, retry_delay=0.1):
+def refusing_url():
+    """An address where nothing listens: every connection is refused, which is what Geofabrik
+    does to some GitHub machines."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{sock.getsockname()[1]}/us/testland/testland-latest.osm.pbf"
+
+
+def fetch(url, deadline=20, no_progress=4, stall=1, retry_delay=0.1, refused=None):
     """Run the script. Returns (exit code, downloaded bytes or None, log, seconds)."""
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "region.osm.pbf")
@@ -129,7 +166,8 @@ def fetch(url, deadline=20, no_progress=4, stall=1, retry_delay=0.1):
         r = subprocess.run(
             [sys.executable, SCRIPT, url, out, "--state", "testland",
              "--deadline", str(deadline), "--no-progress", str(no_progress),
-             "--stall", str(stall), "--retry-delay", str(retry_delay)],
+             "--stall", str(stall), "--retry-delay", str(retry_delay)]
+            + (["--refused", str(refused)] if refused is not None else []),
             capture_output=True, text=True, timeout=60,
         )
         data = open(out, "rb").read() if os.path.exists(out) else None
@@ -225,14 +263,40 @@ def test_server_that_cannot_resume_still_finishes():
 
 
 def test_refused_connection_gives_up_and_leaves_no_file():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    code, data, log, secs = fetch(f"http://127.0.0.1:{port}/us/testland/testland-latest.osm.pbf", no_progress=2)
+    code, data, log, secs = fetch(refusing_url(), no_progress=2)
     assert code == 1, log
     assert data is None
     assert "::error::testland" in log, log
     assert 2 <= secs < 6, f"gave up after {secs:.1f} s"
+
+
+def test_refused_machine_gives_up_early_so_another_can_try():
+    code, data, log, secs = fetch(refusing_url(), no_progress=15, refused=1)
+    assert code == 1, log
+    assert data is None
+    assert "::error::testland" in log and "refused" in log, log
+    assert 1 <= secs < 5, f"gave up after {secs:.1f} s"
+
+
+def test_short_refusal_is_waited_out():
+    with MapServer(closed_for=0.7) as s:
+        code, data, log, _ = fetch(s.url, refused=5)
+    assert "curl: (7)" in log, f"the server never refused: {log}"
+    assert code == 0, log
+    assert data == s.files["261216"]
+
+
+def test_refusals_after_data_arrived_do_not_end_the_download_early():
+    def go_away(server):
+        server.on_request = None
+        server.close_for(2.5)
+
+    with MapServer(plan=[{"drop": 100_000}], on_request=go_away) as s:
+        code, data, log, _ = fetch(s.url, no_progress=15, refused=1)
+    assert "curl: (7)" in log, f"the server never refused: {log}"
+    assert code == 0, log
+    assert data == s.files["261216"]
+    assert [first for _, first in s.served] == [0, 100_000], s.served
 
 
 def test_deadline_stops_a_download_that_would_take_too_long():
