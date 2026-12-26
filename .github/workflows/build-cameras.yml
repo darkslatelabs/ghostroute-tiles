@@ -34,12 +34,21 @@ on:
     # day. The job is cheap (one tag-filter pass per state); add cron lines for
     # sub-daily freshness.
     - cron: '23 3 * * *'
+  workflow_call:
+    inputs:
+      states:
+        description: 'Overdue regions selected by the freshness watchdog'
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       states:
         description: 'Comma-separated state ids to rebuild (blank = all)'
         required: false
         default: ''
+
+# A late schedule or a manual rebuild must not race another catalog writer.
+concurrency: camera-release-writer
 
 permissions:
   contents: write  # publish release assets
@@ -60,7 +69,7 @@ jobs:
       # is the cron string GitHub actually used — print it, and warn when it is not the one this
       # file declares. EXPECTED must be kept equal to the `cron:` line above.
       - name: Which schedule fired this run?
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' && !inputs.states
         env:
           FIRED: ${{ github.event.schedule }}
           EXPECTED: '23 3 * * *'
@@ -87,7 +96,7 @@ jobs:
           print("matrix=" + json.dumps({"include": rows}))
           PY
         env:
-          STATES_FILTER: ${{ github.event.inputs.states }}
+          STATES_FILTER: ${{ inputs.states }}
 
   build:
     needs: setup

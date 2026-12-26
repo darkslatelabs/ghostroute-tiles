@@ -12,17 +12,69 @@ name: Camera freshness watchdog
 
 on:
   schedule:
-    # Every 6h — the daily build runs at 08:00 UTC, so a freeze is caught within
-    # hours instead of the 14 days it took last time.
+    # Independent of the daily 03:23 UTC build.
     - cron: '0 */6 * * *'
   workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/build-cameras.yml
+      - .github/workflows/cameras-freshness-watch.yml
+      - scripts/ghostroute-tiles-workflow/states-to-retry.py
 
 permissions:
   contents: read
-  issues: write # open/update the staleness alarm issue
+  actions: read
 
 jobs:
+  # Inspect the actual release even when the catalog itself is fresh.
+  # A pull request or manual run can test the selection without publishing.
+  overdue:
+    runs-on: ubuntu-latest
+    outputs:
+      states: ${{ steps.select.outputs.states }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/ghostroute-tiles-workflow/test_states_to_retry.py
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A failed API read must never look like an empty release.
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          busy=$(gh api "$repo/actions/workflows/build-cameras.yml/runs?per_page=30" \
+            --jq '[.workflow_runs[] | select(.status != "completed")] | length')
+          if [ "$busy" -gt 0 ]; then
+            echo "A build is already pending or running." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api "$repo/releases/tags/cameras-latest" > release.json
+          jq -e '(.assets | type == "array") and (.assets | length > 0)' release.json > /dev/null
+          dir=scripts/ghostroute-tiles-workflow
+          python3 "$dir/states-to-retry.py" \
+            --matrix "$(jq -c '{include:[.regions[]|{id,path}]}' "$dir/states.json")" \
+            --release release.json --since "$(jq -nr 'now - 30 * 3600 | todateiso8601')" \
+            --summary "$GITHUB_STEP_SUMMARY" > selection
+          states=$(sed -n 's/^matrix=//p' selection | jq -r '[.include[].id] | join(",")')
+          echo "states=$states" >> "$GITHUB_OUTPUT"
+
+  recover:
+    needs: overdue
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main' && needs.overdue.outputs.states != ''
+    uses: ./.github/workflows/build-cameras.yml
+    permissions:
+      contents: write
+    with:
+      states: ${{ needs.overdue.outputs.states }}
+
   watch:
+    if: github.event_name != 'pull_request'
+    permissions:
+      actions: read
+      contents: read
+      issues: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
