@@ -13,6 +13,16 @@ the app polls the catalog and downloads only changed states. Tiles (`build-tiles
 and basemaps (`basemap-latest`) are SEPARATE producers on their own cadences. Repo:
 `darkslatelabs/ghostroute-tiles`.
 
+## Automatic recovery
+
+Every six hours the independent watchdog checks each region in the public release. A missing,
+unfinished or more than 30-hour-old file qualifies for another build. A queued or running daily
+build takes precedence. The scheduled check on main sends the overdue region IDs to the same
+builder, including the normal publication guards, fresh-machine retries and catalog checks.
+A missed daily run can therefore recover all 52 regions. An unreadable release response fails
+the check. A manual watchdog run previews the selection without starting builds.
+The catalog alarm runs independently and can stay red until the next check confirms recovery.
+
 ## INVARIANTS — do not break these
 
 1. **The daily job stays ENABLED.** `build-cameras.yml` runs on `cron: '23 3 * * *'` (off-peak odd minute since `2d0ab43`, 2026-09-05 — the old `0 8` slot drifted 3–12 h). If the workflow
